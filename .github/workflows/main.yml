@@ -1,0 +1,149 @@
+name: Build Bazresyar Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bazresyar-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      # Supports all three upload styles:
+      # 1) source files directly in repository root
+      # 2) source files inside bazresyar-next/
+      # 3) the supplied Bazresyar-3.0.0-Professional.zip in repository root
+      - name: Detect or extract project root
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package.json ]; then
+            APP_DIR="$GITHUB_WORKSPACE"
+          elif [ -f bazresyar-next/package.json ]; then
+            APP_DIR="$GITHUB_WORKSPACE/bazresyar-next"
+          else
+            python3 - <<'PY'
+          import os, pathlib, zipfile, sys
+          workspace = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
+          candidates = sorted(workspace.glob("*.zip"))
+          selected = None
+          for archive in candidates:
+              try:
+                  with zipfile.ZipFile(archive) as z:
+                      names = z.namelist()
+                      packages = [n for n in names if pathlib.PurePosixPath(n).name == "package.json"]
+                      if packages:
+                          packages.sort(key=lambda n: (len(pathlib.PurePosixPath(n).parts), n))
+                          selected = (archive, packages[0])
+                          break
+              except zipfile.BadZipFile:
+                  continue
+          if not selected:
+              print("::error::No package.json found in repository root, bazresyar-next/, or any root ZIP archive.")
+              for path in sorted(workspace.iterdir()):
+                  print(path.name)
+              sys.exit(1)
+          archive, package_path = selected
+          destination = pathlib.Path(os.environ["RUNNER_TEMP"]) / "bazresyar-source"
+          destination.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(archive) as z:
+              for info in z.infolist():
+                  target = (destination / info.filename).resolve()
+                  if destination.resolve() not in target.parents and target != destination.resolve():
+                      raise SystemExit(f"Unsafe ZIP path: {info.filename}")
+              z.extractall(destination)
+          project_rel = pathlib.PurePosixPath(package_path).parent.as_posix()
+          project_dir = destination if project_rel == "." else destination / project_rel
+          if not (project_dir / "package.json").is_file():
+              raise SystemExit("Extracted archive does not contain package.json at detected project root.")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"APP_DIR={project_dir}\n")
+          print(f"Extracted {archive.name} to {project_dir}")
+          PY
+          fi
+          if [ -z "${APP_DIR:-}" ]; then
+            # APP_DIR is set by the archive-extraction branch through GITHUB_ENV.
+            APP_DIR="$(grep '^APP_DIR=' "$GITHUB_ENV" | tail -1 | cut -d= -f2-)"
+          else
+            echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          fi
+          test -f "$APP_DIR/package.json"
+          echo "Using project root: $APP_DIR"
+          find "$APP_DIR" -maxdepth 2 -type f | sort | head -80
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+        working-directory: ${{ env.APP_DIR }}
+
+      - name: Validate source
+        run: npm run check
+        working-directory: ${{ env.APP_DIR }}
+
+      - name: Run domain tests
+        run: npm test
+        working-directory: ${{ env.APP_DIR }}
+
+      - name: Build web application
+        run: npm run build
+        working-directory: ${{ env.APP_DIR }}
+
+      - name: Generate Android project if missing
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+        working-directory: ${{ env.APP_DIR }}
+
+      - name: Sync Capacitor assets
+        run: npx cap sync android
+        working-directory: ${{ env.APP_DIR }}
+
+      - name: Build installable debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x android/gradlew
+          cd android
+          ./gradlew assembleDebug --no-daemon
+          test -s app/build/outputs/apk/debug/app-debug.apk
+        working-directory: ${{ env.APP_DIR }}
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bazresyar-v3-debug-apk
+          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+          
